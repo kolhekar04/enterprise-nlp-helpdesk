@@ -1,0 +1,12 @@
+
+.env
+
+rag/
+
+__pycache__/
+*.pyc
+complaints_database.db
+faiss_index/
+chroma_db/
+
+temp.pdf
