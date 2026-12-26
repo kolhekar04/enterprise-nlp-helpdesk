@@ -77,7 +77,27 @@ def extract_structured_complaint(text, llm):
     result = chain.invoke({"text": text}).content
 
     try:
+        #clean_json = result.replace("```json", "").replace("```", "").strip()
+        if hasattr(result, "content"):
+            result = result.content
+
+        if isinstance(result, list):
+            parts = []
+            for item in result:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict) and item.get("type") == "text":
+                    parts.append(item.get("text") or "")
+                elif isinstance(item, dict) and item.get("type") is None:
+                    parts.append(item.get("text") or json.dumps(item))
+            result = "\n".join(parts)
+        elif isinstance(result, dict):
+            result = json.dumps(result)
+        else:
+            result = "" if result is None else str(result)
+
         clean_json = result.replace("```json", "").replace("```", "").strip()
+
         return json.loads(clean_json)
     except json.JSONDecodeError:
         return [{
