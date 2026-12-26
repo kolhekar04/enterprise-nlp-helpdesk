@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import PyPDF2
 from langchain_community.vectorstores import FAISS
@@ -8,19 +9,49 @@ from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmb
 
 FAISS_DB_PATH = "faiss_index"
 
+
 def get_llm_and_embeddings():
     """Initializes Google Gemini LLM and Embeddings instances."""
     api_key = os.getenv("GOOGLE_API_KEY")
     llm = ChatGoogleGenerativeAI(
         model="gemini-2.5-flash",
         google_api_key=api_key,
-        temperature=0.1
+        temperature=0.1,
     )
     embeddings = GoogleGenerativeAIEmbeddings(
         model="models/gemini-embedding-001",
-        google_api_key=api_key
+        google_api_key=api_key,
     )
     return llm, embeddings
+
+
+def _extract_text(result) -> str:
+    """Normalizes LLM outputs (AIMessage, content-block lists, dicts, or str) into plain text."""
+    if hasattr(result, "content"):
+        result = result.content
+
+    if isinstance(result, list):
+        parts = []
+        for item in result:
+            if isinstance(item, str):
+                if item:
+                    parts.append(item)
+            elif isinstance(item, dict):
+                block_type = item.get("type")
+                if block_type == "text":
+                    text_val = item.get("text") or ""
+                    if text_val:
+                        parts.append(text_val)
+                elif block_type is None:
+                    text_val = item.get("text")
+                    parts.append(text_val if text_val else json.dumps(item))
+        return "\n".join(parts)
+
+    if isinstance(result, dict):
+        return json.dumps(result)
+
+    return "" if result is None else str(result)
+
 
 def load_vector_store(embeddings):
     """Loads existing FAISS vector store from local disk if present."""
@@ -33,6 +64,7 @@ def load_vector_store(embeddings):
             return None
     return None
 
+
 def extract_text_from_pdf(uploaded_file):
     """Extracts raw text from an uploaded PDF file."""
     reader = PyPDF2.PdfReader(uploaded_file)
@@ -42,6 +74,7 @@ def extract_text_from_pdf(uploaded_file):
         if extracted:
             text += extracted + "\n"
     return text
+
 
 def update_faiss_vector_store(text, embeddings, current_vector_store):
     """Chunks text and merges it into the local persistent FAISS vector store."""
@@ -57,6 +90,7 @@ def update_faiss_vector_store(text, embeddings, current_vector_store):
 
     updated_store.save_local(FAISS_DB_PATH)
     return updated_store
+
 
 def extract_structured_complaint(text, llm):
     """Extracts structured metadata using Gemini LLM into clean JSON."""
@@ -74,39 +108,36 @@ def extract_structured_complaint(text, llm):
         "Text: {text}"
     )
     chain = prompt | llm
-    result = chain.invoke({"text": text}).content
+    result = chain.invoke({"text": text})
 
     try:
-        #clean_json = result.replace("```json", "").replace("```", "").strip()
-        if hasattr(result, "content"):
-            result = result.content
+        raw_text = _extract_text(result)
+        fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", raw_text)
+        clean_json = fence_match.group(1).strip() if fence_match else raw_text.strip()
 
-        if isinstance(result, list):
-            parts = []
-            for item in result:
-                if isinstance(item, str):
-                    parts.append(item)
-                elif isinstance(item, dict) and item.get("type") == "text":
-                    parts.append(item.get("text") or "")
-                elif isinstance(item, dict) and item.get("type") is None:
-                    parts.append(item.get("text") or json.dumps(item))
-            result = "\n".join(parts)
-        elif isinstance(result, dict):
-            result = json.dumps(result)
-        else:
-            result = "" if result is None else str(result)
+        try:
+            parsed = json.loads(clean_json)
+        except json.JSONDecodeError:
+            if "[" in clean_json and "]" in clean_json:
+                sliced = clean_json[clean_json.find("["):clean_json.rfind("]") + 1]
+                parsed = json.loads(sliced)
+            else:
+                raise
 
-        clean_json = result.replace("```json", "").replace("```", "").strip()
-
-        return json.loads(clean_json)
+        if isinstance(parsed, dict):
+            return [parsed]
+        if isinstance(parsed, list):
+            return parsed
+        raise json.JSONDecodeError("Expected JSON array or object", clean_json, 0)
     except json.JSONDecodeError:
         return [{
             "customer_name": "Parsing Error",
             "category": "Parsing Error",
             "product_type": "Parsing Error",
             "issue_summary": "Could not extract data.",
-            "sentiment": "Neutral"
+            "sentiment": "Neutral",
         }]
+
 
 def query_rag_assistant(query, vector_store, chat_history, llm):
     """Queries vector store with similarity search and multi-turn context memory."""
@@ -114,7 +145,10 @@ def query_rag_assistant(query, vector_store, chat_history, llm):
     context = "\n---\n".join([d.page_content for d in docs])
 
     formatted_history = (
-        "\n".join([f"{msg['role'].capitalize()}: {msg['content']}" for msg in chat_history[-6:]])
+        "\n".join([
+            f"{msg['role'].capitalize()}: {_extract_text(msg['content'])}"
+            for msg in chat_history[-6:]
+        ])
         if chat_history else "None"
     )
 
@@ -125,11 +159,10 @@ def query_rag_assistant(query, vector_store, chat_history, llm):
         "User Question: {query}"
     )
     chain = prompt | llm
-    response = chain.invoke({
+    response = _extract_text(chain.invoke({
         "context": context,
         "history": formatted_history,
-        "query": query
-    }).content
+        "query": query,
+    }))
 
-    # NEW: Return both the response AND the retrieved context
     return response, context
